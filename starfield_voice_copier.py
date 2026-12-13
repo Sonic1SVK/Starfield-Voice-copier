@@ -1,208 +1,131 @@
-import sys
+import re
 import shutil
+import sys
 from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QComboBox, QLineEdit, QPushButton, QProgressBar,
-    QTextEdit, QFileDialog, QMessageBox
+    QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
-# Language mapping from the original Inno Setup script
-LANG_MAP = {
-    "English": "en",
-    "German": "de",
-    "French": "fr",
-    "Italian": "it",
-    "Spanish": "es",
-    "Polish": "pl",
-    "Portuguese": "pt",
-    "Japanese": "ja",
-    "Korean": "ko",
-    "Chinese": "zh",
+LANGUAGES = {
+    "English": "en", "German": "de", "French": "fr", "Italian": "it",
+    "Spanish": "es", "Polish": "pl", "Portuguese": "pt",
+    "Japanese": "ja", "Korean": "ko", "Chinese": "zh",
 }
 
-# File patterns to copy (same as in the original .iss file)
-def get_patterns(lang_code: str):
-    return [
-        f"*Voices_{lang_code}.ba2",
-        f"*Voices_{lang_code}_*.ba2",
-        f"*voices_{lang_code}.ba2",
-        f"*voices_{lang_code}_*.ba2",
-        "*.esm",
-    ]
+
+def is_voice_file(path: Path, code: str) -> bool:
+    low = path.name.lower()
+    if not low.endswith(".ba2") or "voices" not in low:
+        return False
+    if re.search(rf"_{re.escape(code)}(?:[0-9_.]|$)", low):
+        return True
+    if code == "en" and re.match(r"^starfield\s*-\s*voices(?:[0-9]|patch).*\.ba2$", low):
+        return True
+    return False
 
 
-class CopyWorker(QThread):
-    """Worker thread that performs the copying and emits progress signals."""
-    progress = Signal(int, str)      # percentage, text
-    finished = Signal(bool, str)     # success, message
+class FileCopyTask(QThread):
+    step = Signal(int, str)
+    done = Signal(bool, str)
 
-    def __init__(self, src: Path, dst: Path, lang_code: str):
+    def __init__(self, source_dir: Path, target_dir: Path, code: str):
         super().__init__()
-        self.src = src
-        self.dst = dst
-        self.lang_code = lang_code
-        self._cancelled = False
-
-    def cancel(self):
-        self._cancelled = True
+        self.source_dir = source_dir
+        self.target_dir = target_dir
+        self.code = code
 
     def run(self):
         try:
-            self.dst.mkdir(parents=True, exist_ok=True)
-
-            # 1) Collect all files to copy
-            files_to_copy = []
-            for pattern in get_patterns(self.lang_code):
-                for f in self.src.glob(pattern):
-                    if f.is_file():
-                        files_to_copy.append(f)
-
-            if not files_to_copy:
-                self.finished.emit(False, "No files found to copy for the selected language.")
+            self.target_dir.mkdir(parents=True, exist_ok=True)
+            matched = sorted(
+                [p for p in self.source_dir.iterdir() if p.is_file() and is_voice_file(p, self.code)],
+                key=lambda x: x.name.lower(),
+            )
+            if not matched:
+                self.done.emit(False, "No voice files found for this language.")
                 return
-
-            total = len(files_to_copy)
-            copied = 0
-
-            # 2) Copying with progress bar updates
-            for src_file in files_to_copy:
-                if self._cancelled:
-                    self.finished.emit(False, "Copying was cancelled.")
-                    return
-
-                dst_file = self.dst / src_file.name
-                shutil.copy2(src_file, dst_file)
-
-                copied += 1
-                percent = int(copied / total * 100)
-                self.progress.emit(percent, f"Copying {src_file.name} ({copied}/{total})")
-
-            self.finished.emit(True, f"Successfully copied {copied} files for language {self.lang_code.upper()}.")
-
-        except Exception as e:
-            self.finished.emit(False, f"Error during copying: {e}")
+            for idx, item in enumerate(matched, start=1):
+                shutil.copy2(item, self.target_dir / item.name)
+                self.step.emit(int(idx * 100 / len(matched)), f"Copied {item.name} ({idx}/{len(matched)})")
+            self.done.emit(True, f"Copied {len(matched)} voice files for [{self.code.upper()}].")
+        except Exception as err:
+            self.done.emit(False, f"Copy failed: {err}")
 
 
-class MainWindow(QMainWindow):
+class CopierApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Starfield Voice & Core Files Copier")
-        self.setMinimumSize(650, 520)
+        self.setWindowTitle("Starfield Voice Copier")
+        self.setMinimumSize(640, 500)
+        root = QWidget()
+        self.setCentralWidget(root)
+        box = QVBoxLayout(root)
 
-        central = QWidget()
-        self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
+        row_lang = QHBoxLayout()
+        row_lang.addWidget(QLabel("Language:"))
+        self.combo = QComboBox()
+        self.combo.addItems(list(LANGUAGES.keys()))
+        row_lang.addWidget(self.combo)
+        box.addLayout(row_lang)
 
-        # Language selection
-        lang_layout = QHBoxLayout()
-        lang_layout.addWidget(QLabel("Language:"))
-        self.lang_combo = QComboBox()
-        self.lang_combo.addItems(LANG_MAP.keys())
-        lang_layout.addWidget(self.lang_combo)
-        layout.addLayout(lang_layout)
+        self.in_src = QLineEdit()
+        self.in_dst = QLineEdit()
+        for label, field in [("Source Data:", self.in_src), ("Target Data:", self.in_dst)]:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label))
+            row.addWidget(field)
+            btn = QPushButton("Select...")
+            btn.clicked.connect(lambda _, f=field: self.pick_dir(f))
+            row.addWidget(btn)
+            box.addLayout(row)
 
-        # Source folder
-        src_layout = QHBoxLayout()
-        src_layout.addWidget(QLabel("Source Data Folder:"))
-        self.src_edit = QLineEdit()
-        src_layout.addWidget(self.src_edit)
-        src_btn = QPushButton("Browse...")
-        src_btn.clicked.connect(self.browse_src)
-        src_layout.addWidget(src_btn)
-        layout.addLayout(src_layout)
+        self.bar = QProgressBar()
+        self.lbl = QLabel("Idle.")
+        self.btn_run = QPushButton("Copy Voices")
+        self.btn_run.clicked.connect(self.launch_copy)
+        self.out_log = QTextEdit(readOnly=True)
 
-        # Destination folder
-        dst_layout = QHBoxLayout()
-        dst_layout.addWidget(QLabel("Destination Data Folder:"))
-        self.dst_edit = QLineEdit()
-        dst_layout.addWidget(self.dst_edit)
-        dst_btn = QPushButton("Browse...")
-        dst_btn.clicked.connect(self.browse_dst)
-        dst_layout.addWidget(dst_btn)
-        layout.addLayout(dst_layout)
+        for w in (self.bar, self.lbl, self.btn_run, self.out_log):
+            box.addWidget(w)
+        self.task = None
 
-        # Progress bar
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setValue(0)
-        layout.addWidget(self.progress_bar)
+    def pick_dir(self, target_field: QLineEdit):
+        chosen = QFileDialog.getExistingDirectory(self, "Choose Folder")
+        if chosen:
+            target_field.setText(chosen)
 
-        # Status text
-        self.status_label = QLabel("Ready.")
-        layout.addWidget(self.status_label)
-
-        # Copy button
-        self.copy_btn = QPushButton("Copy")
-        self.copy_btn.clicked.connect(self.start_copy)
-        layout.addWidget(self.copy_btn)
-
-        # Log
-        self.log = QTextEdit()
-        self.log.setReadOnly(True)
-        layout.addWidget(self.log)
-
-        self.worker = None
-
-    def browse_src(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select Source Data Folder")
-        if folder:
-            self.src_edit.setText(folder)
-
-    def browse_dst(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select Destination Data Folder")
-        if folder:
-            self.dst_edit.setText(folder)
-
-    def start_copy(self):
-        src = Path(self.src_edit.text().strip())
-        dst = Path(self.dst_edit.text().strip())
-        lang = self.lang_combo.currentText()
-        lang_code = LANG_MAP[lang]
-
-        if not src.is_dir():
-            QMessageBox.warning(self, "Error", "Source folder does not exist.")
+    def launch_copy(self):
+        s_dir = Path(self.in_src.text().strip())
+        d_dir = Path(self.in_dst.text().strip())
+        code = LANGUAGES[self.combo.currentText()]
+        if not s_dir.is_dir() or not d_dir.is_dir():
+            QMessageBox.warning(self, "Invalid Path", "Check both source and target folders.")
             return
-        if not dst.is_dir():
-            QMessageBox.warning(self, "Error", "Destination folder does not exist.")
-            return
+        self.btn_run.setEnabled(False)
+        self.bar.setValue(0)
+        self.out_log.clear()
+        self.task = FileCopyTask(s_dir, d_dir, code)
+        self.task.step.connect(self.on_step)
+        self.task.done.connect(self.on_finish)
+        self.task.start()
 
-        # Optional check if destination contains "data" (similar to the .iss script)
-        if "data" not in str(dst).lower():
-            reply = QMessageBox.question(
-                self, "Warning",
-                "The destination folder does not contain the word 'Data'. Do you really want to continue?",
-                QMessageBox.Yes | QMessageBox.No
-            )
-            if reply != QMessageBox.Yes:
-                return
+    def on_step(self, pct: int, msg: str):
+        self.bar.setValue(pct)
+        self.lbl.setText(msg)
+        self.out_log.append(msg)
 
-        self.copy_btn.setEnabled(False)
-        self.progress_bar.setValue(0)
-        self.log.clear()
-        self.log.append(f"Starting copy for language: {lang} ({lang_code})")
-
-        self.worker = CopyWorker(src, dst, lang_code)
-        self.worker.progress.connect(self.on_progress)
-        self.worker.finished.connect(self.on_finished)
-        self.worker.start()
-
-    def on_progress(self, percent: int, text: str):
-        self.progress_bar.setValue(percent)
-        self.status_label.setText(text)
-
-    def on_finished(self, success: bool, message: str):
-        self.copy_btn.setEnabled(True)
-        self.status_label.setText(message)
-        self.log.append(message)
-        if success:
-            QMessageBox.information(self, "Done", message)
-        else:
-            QMessageBox.warning(self, "Error", message)
+    def on_finish(self, ok: bool, msg: str):
+        self.btn_run.setEnabled(True)
+        self.lbl.setText(msg)
+        self.out_log.append(msg)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Result", msg)
 
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    win = MainWindow()
-    win.show()
+    ui = CopierApp()
+    ui.show()
     sys.exit(app.exec())
